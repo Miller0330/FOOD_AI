@@ -135,7 +135,61 @@ def warmup():
     return True
 
 
-def build_query(detections, nutrition, recommendations, weight, name_map, category_map):
+_GOAL_TEXT = {'gain': '增肌（建議時重視蛋白質與足夠的熱量）',
+              'lose': '減重（建議時重視控制熱量、飽足感與膳食纖維）',
+              'maintain': '維持體重（建議時重視均衡）'}
+_SEX_TEXT = {'male': '男性', 'female': '女性'}
+_ACTIVITY_TEXT = {'low': '幾乎不運動', 'light': '每週輕度運動 1 到 3 天',
+                  'moderate': '每週中等強度運動 3 到 5 天', 'high': '每週高強度運動 6 天以上'}
+
+
+def _load_profile():
+    """讀取使用者的個人資料（diet_log 的 profile）；讀不到就當作沒填，不影響建議功能。"""
+    try:
+        import diet_log
+        return diet_log.get_profile()
+    except Exception as e:
+        print(f"[LLM] 讀取個人資料失敗：{e}")
+        return {}
+
+
+def avoid_words(profile):
+    """把「過敏或不吃的食物」拆成關鍵字（用頓號、逗號、空白等分隔）。"""
+    return [w for w in re.split(r'[、,，;；/／\s]+', profile.get('avoid') or '') if w]
+
+
+def profile_text(profile=None):
+    """個人資料轉成提示詞片段；一項都沒填就回傳空字串。資料只放進提示詞，不會改變程式算出的營養數字。"""
+    profile = _load_profile() if profile is None else profile
+    lines = []
+    if profile.get('avoid'):
+        lines.append(f"過敏或不吃的食物：{profile['avoid']}（絕對不要推薦這些食物，也不要推薦含有它們的料理；"
+                     f"可能是過敏也可能只是不吃，提到時照原樣說「過敏或不吃」，不要自己斷定是哪一種）")
+    if profile.get('likes'):
+        lines.append(f"飲食喜好：{profile['likes']}（建議時盡量配合）")
+    if profile.get('goal') in _GOAL_TEXT:
+        lines.append(f"目標：{_GOAL_TEXT[profile['goal']]}")
+    body = []
+    if profile.get('age'):
+        body.append(f"{profile['age']} 歲")
+    if profile.get('sex') in _SEX_TEXT:
+        body.append(_SEX_TEXT[profile['sex']])
+    if profile.get('height_cm'):
+        body.append(f"身高 {profile['height_cm']:g} 公分")
+    if profile.get('weight_kg'):
+        body.append(f"體重 {profile['weight_kg']:g} 公斤")
+    if profile.get('activity') in _ACTIVITY_TEXT:
+        body.append(_ACTIVITY_TEXT[profile['activity']])
+    if body:
+        lines.append('身體資訊：' + '、'.join(body))
+    if not lines:
+        return ''
+    return ("【使用者的個人資料】\n" + '\n'.join(lines) + "\n"
+            "請讓建議符合這些資料。只能引用上面提供的資料，不要自己計算 BMI、基礎代謝或每日熱量等數字，"
+            "也不要假設資料以外的病史或習慣。\n")
+
+
+def build_query(detections, nutrition, recommendations, weight, name_map, category_map, avoid=()):
     food_list = '、'.join([f"{name_map.get(k, k)}{v}份" for k, v in detections.items()])
     cal_pct = round(recommendations.get('calories', {}).get('percentage', 0), 1)
     protein_pct = round(recommendations.get('protein', {}).get('percentage', 0), 1)
@@ -171,7 +225,9 @@ def build_query(detections, nutrition, recommendations, weight, name_map, catego
 
     suggestion_lines = []
     for nutrient, candidates in needs[:3]:
-        picks = [name for name, cat in candidates if cat not in categories_eaten][:3]
+        # 候選食物先濾掉使用者過敏或不吃的（關鍵字比對），免得提示詞一邊要模型推薦、一邊又要它避開
+        picks = [name for name, cat in candidates
+                 if cat not in categories_eaten and not any(w in name for w in avoid)][:3]
         if picks:
             suggestion_lines.append(f"缺{nutrient}，可補{'、'.join(picks)}")
     if cal_pct >= 40 or fat_pct >= 40:
@@ -194,7 +250,9 @@ def get_llm_advice(detections, nutrition, recommendations, weight, name_map=None
     if not detections:
         return "這次沒有偵測到食物，請重新拍攝或確認照片中有清楚的食物內容。"
 
-    query = build_query(detections, nutrition, recommendations, weight, name_map or {}, category_map or {})
+    profile = _load_profile()
+    query = profile_text(profile) + build_query(detections, nutrition, recommendations, weight,
+                                                name_map or {}, category_map or {}, avoid=avoid_words(profile))
     advice = ''
     try:
         with _lock:
@@ -236,10 +294,10 @@ def _record_text(payload):
             f"【吃過的食物類別】{cats}\n")
 
 
-def build_daily_query(payload):
+def build_daily_query(payload, profile_block=''):
     return (
         f"以下是使用者{payload['day']}一整天的飲食紀錄，數字都已經由程式算好，請直接引用，不要自己重新計算，"
-        f"也不要提到紀錄裡沒有出現的食物。\n" + _record_text(payload) +
+        f"也不要提到紀錄裡沒有出現的食物。\n" + _record_text(payload) + profile_block +
         f"你是一位親切的營養師，正在跟朋友聊他今天的飲食。請用台灣繁體中文，寫成兩段話，共180到250字："
         f"第一段總結今天吃了什麼，以及跟每日建議量比起來的整體狀況（挑最突出的一兩項說就好）；"
         f"第二段說說你看出的飲食模式（例如哪一餐最豐盛、少了哪類食物），再給明天1到2個具體容易做到的建議。"
@@ -264,7 +322,7 @@ def get_daily_summary(payload):
     try:
         with _lock:
             raw, finish = chat([{'role': 'system', 'content': SYSTEM_PROMPT},
-                                {'role': 'user', 'content': build_daily_query(payload)}],
+                                {'role': 'user', 'content': build_daily_query(payload, profile_text())}],
                                max_tokens=max(GEN_MAX_TOKENS, 700))
         text = _clean(raw, truncated=(finish == 'length'), keep_paragraphs=True)
     except Exception as e:
@@ -287,7 +345,7 @@ _CHAT_RULES = (
 
 def build_chat_system(payload):
     record = _record_text(payload) if payload['meals'] else "使用者今天還沒有任何飲食紀錄。\n"
-    return _CHAT_RULES + f"\n今天是{payload['day']}。\n" + record
+    return _CHAT_RULES + f"\n今天是{payload['day']}。\n" + record + profile_text()
 
 
 def _clean_piece(piece):

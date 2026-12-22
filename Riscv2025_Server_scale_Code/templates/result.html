@@ -371,7 +371,7 @@
 
                 <div class="text-center">
                     {% if result.meal_id %}
-                    <div class="small text-muted mb-2">已記錄到今日飲食紀錄（調整份量會同步更新）｜<a href="/log">查看今日紀錄</a></div>
+                    <div class="small text-muted mb-2">已記錄到 {{ result.meal_day }} {{ result.meal_time }} 的飲食紀錄（調整份量會同步更新）｜<a href="/log?date={{ result.meal_day }}">查看當天紀錄</a>（可在那裡修改進食時間）</div>
                     {% endif %}
                     <a href="/" class="btn btn-primary">
                         <span>重新辨識</span>

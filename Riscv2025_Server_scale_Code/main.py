@@ -127,7 +127,26 @@ def get_advice(token):
                     'model': model_fn() if model_fn else None})
 
 
-def _process_upload(mode, file, detection_weight):
+def _parse_when(value):
+    """進食時間（瀏覽器 datetime-local 的格式 YYYY-MM-DDTHH:MM）。格式不對或在未來就丟 ValueError（訊息可直接顯示）。"""
+    try:
+        when = datetime.strptime(str(value or '').strip().replace(' ', 'T'), '%Y-%m-%dT%H:%M')
+    except ValueError:
+        raise ValueError('時間格式不正確')
+    if when > datetime.now() + timedelta(minutes=1):
+        raise ValueError('進食時間不能在未來')
+    return when
+
+
+def _eaten_at_or_none(value):
+    """上傳表單帶來的進食時間（補登用）；沒填或不合法就當作沒填，這餐用現在時間記錄。"""
+    try:
+        return _parse_when(value)
+    except ValueError:
+        return None
+
+
+def _process_upload(mode, file, detection_weight, eaten_at=None):
     """/detect 與 /detect100 共用的流程；兩者只差在偵測器、營養資料與顯示名稱。"""
     request_start = time.time()
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -152,7 +171,8 @@ def _process_upload(mode, file, detection_weight):
     # 結果頁讓使用者自己換選；同類別的重疊框只算一次
     groups = group_candidates(detections, allowed=set(mode['nutrition']))
     ctx = {'mode_id': mode['id'], 'groups': groups, 'img_shape': img.shape, 'result_filename': result_filename,
-           'inference_time': inference_time, 'detection_weight': detection_weight, 'timestamp': timestamp}
+           'inference_time': inference_time, 'detection_weight': detection_weight, 'timestamp': timestamp,
+           'eaten_at': eaten_at}   # 補登時使用者指定的進食時間；None = 現在
     return _render_result(mode, ctx, request_start)
 
 
@@ -233,8 +253,10 @@ def _render_result(mode, ctx, request_start, chosen=None):
     }
     if dlog and portion_rows:
         try:   # 紀錄寫入失敗不應該讓結果頁打不開
+            when = ctx.get('eaten_at') or datetime.now()
             result_data['meal_id'] = dlog.add_meal(mode['id'], result_data['result_image'], detection_weight,
-                                                   _log_items(mode, portion_rows))
+                                                   _log_items(mode, portion_rows), eaten_at=when)
+            result_data['meal_day'], result_data['meal_time'] = when.strftime('%Y-%m-%d'), when.strftime('%H:%M')
         except Exception as e:
             print(f"寫入飲食紀錄失敗: {e}")
     _attach_advice(result_data, counts, total, recs, detection_weight,
@@ -283,7 +305,8 @@ def detect():
     print(f"辨識時重量: {detection_weight}g")
 
     if file:
-        return _process_upload(_MODE_9, file, detection_weight)
+        eaten_at = _eaten_at_or_none(request.form.get('eaten_at')) if dlog else None
+        return _process_upload(_MODE_9, file, detection_weight, eaten_at)
 
 
 if hw.meal100:
@@ -313,7 +336,8 @@ if hw.meal100:
             return redirect(request.url)
         detection_weight = float(request.form.get('weight', 0))
         if file:
-            return _process_upload(_MODE_100, file, detection_weight)
+            eaten_at = _eaten_at_or_none(request.form.get('eaten_at')) if dlog else None
+            return _process_upload(_MODE_100, file, detection_weight, eaten_at)
 
 
 _MODES = {'9': _MODE_9}
@@ -459,10 +483,45 @@ if dlog:
         data = _daily_view(day)
         d = datetime.strptime(day, '%Y-%m-%d')
         summary = dlog.get_summary(day, dlog.signature(data)) if data['meals'] else None
+        now = datetime.now()
+        backfill_at = now if day == now.strftime('%Y-%m-%d') else min(d.replace(hour=12, minute=0), now)
         return render_template('log.html', data=data, summary=summary, chat_enabled=hasattr(hw.llm, 'chat_stream'),
+                               profile_set=dlog.profile_has_data(dlog.get_profile()), meal100=bool(hw.features.get('meal100')),
+                               backfill_default=backfill_at.strftime('%Y-%m-%dT%H:%M'),
+                               backfill_max=now.strftime('%Y-%m-%dT%H:%M'),
                                prev_day=(d - timedelta(days=1)).strftime('%Y-%m-%d'),
                                next_day=(d + timedelta(days=1)).strftime('%Y-%m-%d'),
                                is_today=(day == datetime.now().strftime('%Y-%m-%d')))
+
+    @app.route('/profile')
+    def profile_page():
+        return render_template('profile.html', profile=dlog.get_profile())
+
+    @app.route('/api/profile', methods=['GET', 'POST'])
+    def api_profile():
+        """個人資料（過敏與不吃的食物、喜好、目標、身體資訊）。只會放進 AI 的提示詞，不影響營養數字。"""
+        if request.method == 'GET':
+            return jsonify({'success': True, 'profile': dlog.get_profile()})
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({'success': False, 'error': '資料格式錯誤'}), 400
+        try:
+            saved = dlog.save_profile(data)
+        except ValueError as e:
+            return jsonify({'success': False, 'error': str(e)}), 400
+        return jsonify({'success': True, 'profile': saved})
+
+    @app.route('/api/log/meals/<int:meal_id>/time', methods=['POST'])
+    def log_set_meal_time(meal_id):
+        """修改一筆紀錄的進食時間（可改到別天，這筆就會移過去）。"""
+        body = request.get_json(silent=True) or {}
+        try:
+            when = _parse_when(body.get('eaten_at') if isinstance(body, dict) else None)
+        except ValueError as e:
+            return jsonify({'success': False, 'error': str(e)}), 400
+        if not dlog.set_meal_time(meal_id, when):
+            return jsonify({'success': False, 'error': '找不到這筆紀錄'}), 404
+        return jsonify({'success': True, 'day': when.strftime('%Y-%m-%d')})
 
     @app.route('/api/log/meals/<int:meal_id>', methods=['DELETE'])
     def log_delete_meal(meal_id):

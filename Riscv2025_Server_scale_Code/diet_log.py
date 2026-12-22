@@ -3,13 +3,16 @@
 
 - meals：每次辨識結果一筆（時間、模式、縮圖路徑、合計營養）
 - meal_items：每筆用餐的食物明細（營養數字在寫入時就算好存下，之後營養表更新不會改動歷史）
-- summaries：每日 LLM 總結的快取（當天的紀錄沒變就不重新生成）
+- summaries：每日 LLM 總結的快取（當天的紀錄或個人資料沒變就不重新生成）
+- chat_messages：跟營養師的對話歷史（以天為單位）
+- profile：個人資料（過敏或不吃的食物、喜好、目標、身體資訊），只放進 AI 的提示詞，不影響營養數字
 目前只有單一使用者（user 欄位預設 'default'），之後要加暱稱或個人資料時不必改資料表。
 資料庫位置：環境變數 DIET_LOG_DB，沒設就用本檔旁邊的 data/diet_log.db。
 """
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import threading
 from contextlib import closing
@@ -53,6 +56,18 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_chat_user_day ON chat_messages(user, day, id);
+CREATE TABLE IF NOT EXISTS profile (
+    user TEXT PRIMARY KEY,
+    avoid TEXT NOT NULL DEFAULT '',
+    likes TEXT NOT NULL DEFAULT '',
+    goal TEXT NOT NULL DEFAULT '',
+    age INTEGER,
+    sex TEXT NOT NULL DEFAULT '',
+    height_cm REAL,
+    weight_kg REAL,
+    activity TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS summaries (
     user TEXT NOT NULL,
     day TEXT NOT NULL,
@@ -149,10 +164,94 @@ def get_day(day, user=DEFAULT_USER):
     }
 
 
+def set_meal_time(meal_id, when, user=DEFAULT_USER):
+    """修改一筆紀錄的進食時間（可跨日，這筆就會移到另一天）。回傳該筆紀錄是否存在。"""
+    with closing(_connect()) as c:
+        with c:
+            return c.execute('UPDATE meals SET day = ?, eaten_at = ? WHERE id = ? AND user = ?',
+                             (when.strftime('%Y-%m-%d'), when.strftime('%Y-%m-%d %H:%M:%S'), meal_id, user)).rowcount > 0
+
+
+# ===== 個人資料：過敏與不吃的食物、喜好、目標、身體資訊。只會放進 AI 的提示詞，不會改變程式算出的營養數字 =====
+PROFILE_GOALS = ('gain', 'lose', 'maintain')
+PROFILE_SEX = ('male', 'female')
+PROFILE_ACTIVITY = ('low', 'light', 'moderate', 'high')
+_PROFILE_EMPTY = {'avoid': '', 'likes': '', 'goal': '', 'age': None, 'sex': '', 'height_cm': None,
+                  'weight_kg': None, 'activity': '', 'updated_at': None}
+
+
+def _clean_text(value, label, limit=200):
+    # 換行與連續空白一律壓成單一空格，避免使用者的文字被當成多行指示塞進提示詞
+    text = re.sub(r'\s+', ' ', str(value or '')).strip()
+    if len(text) > limit:
+        raise ValueError(f'{label}最多 {limit} 個字')
+    return text
+
+
+def _clean_number(value, label, low, high, integer=False):
+    if value is None or str(value).strip() == '':
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f'{label}請輸入數字')
+    if not (low <= num <= high):
+        raise ValueError(f'{label}請輸入 {low} 到 {high} 之間的數字')
+    return int(num) if integer else round(num, 1)
+
+
+def _clean_choice(value, allowed, label):
+    value = str(value or '').strip()
+    if value not in ('',) + tuple(allowed):
+        raise ValueError(f'{label}的選項不正確')
+    return value
+
+
+def clean_profile(raw):
+    """檢查並整理使用者填的個人資料；有問題就丟 ValueError（訊息可直接顯示給使用者）。空白欄位代表沒填。"""
+    raw = raw or {}
+    return {
+        'avoid': _clean_text(raw.get('avoid'), '過敏或不吃的食物'),
+        'likes': _clean_text(raw.get('likes'), '飲食喜好'),
+        'goal': _clean_choice(raw.get('goal'), PROFILE_GOALS, '目標'),
+        'age': _clean_number(raw.get('age'), '年齡', 5, 120, integer=True),
+        'sex': _clean_choice(raw.get('sex'), PROFILE_SEX, '性別'),
+        'height_cm': _clean_number(raw.get('height_cm'), '身高', 80, 250),
+        'weight_kg': _clean_number(raw.get('weight_kg'), '體重', 20, 300),
+        'activity': _clean_choice(raw.get('activity'), PROFILE_ACTIVITY, '運動量'),
+    }
+
+
+def get_profile(user=DEFAULT_USER):
+    with closing(_connect()) as c:
+        row = c.execute('SELECT * FROM profile WHERE user = ?', (user,)).fetchone()
+    profile = dict(_PROFILE_EMPTY)
+    if row:
+        profile.update({k: row[k] for k in profile})
+    return profile
+
+
+def profile_has_data(profile):
+    return any(profile.get(k) not in (None, '') for k in _PROFILE_EMPTY if k != 'updated_at')
+
+
+def save_profile(raw, user=DEFAULT_USER):
+    """整理後寫入（整份取代），回傳存下來的內容。"""
+    profile = clean_profile(raw)
+    now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    with closing(_connect()) as c:
+        with c:
+            c.execute('INSERT OR REPLACE INTO profile(user, avoid, likes, goal, age, sex, height_cm, weight_kg, activity, updated_at) '
+                      'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                      (user, profile['avoid'], profile['likes'], profile['goal'], profile['age'], profile['sex'],
+                       profile['height_cm'], profile['weight_kg'], profile['activity'], now))
+    return {**profile, 'updated_at': now}
+
+
 def signature(day_data):
-    """當天紀錄的指紋：新增、刪除或調整份量後會變，用來判斷每日總結快取是否還有效。"""
+    """當天紀錄加上個人資料的指紋：新增、刪除、調整份量或改了個人資料後會變，用來判斷每日總結快取是否還有效。"""
     key = [[m['id'], *[round(m['totals'][k], 1) for k in NUTRIENT_KEYS]] for m in day_data['meals']]
-    return hashlib.sha1(json.dumps(key).encode('utf-8')).hexdigest()
+    return hashlib.sha1(json.dumps([key, get_profile()], ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
 
 
 def add_chat_exchange(day, question, answer, model=None, seconds=None, user=DEFAULT_USER):
