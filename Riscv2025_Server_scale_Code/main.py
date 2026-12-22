@@ -20,6 +20,7 @@ from werkzeug.utils import secure_filename
 from hal import get_platform
 from Detector import TFLiteDetector
 from Calculate import calculate_diet_recommendations
+import personal_targets
 from WeightSensor import initialize_weight_sensor, get_weight_data
 from food_logic import (NUTRIENT_KEYS, FOOD_NAME_MAP, split_by_confidence, compute_nutrition, build_boxes,
                         build_portion_items, AdviceRegistry, cleanup_old_uploads,
@@ -176,6 +177,20 @@ def _process_upload(mode, file, detection_weight, eaten_at=None):
     return _render_result(mode, ctx, request_start)
 
 
+def _recs(total):
+    """每日建議量與達成率。Windows 平台有填個人資料、且資料夠算時用個人化的建議量（程式計算），
+    否則用固定的一般成人值（其他平台一律如此）。"""
+    if dlog:
+        try:
+            targets = personal_targets.compute(dlog.get_profile())['targets']
+        except Exception as e:      # 個人化算不出來不應該讓結果頁打不開
+            print(f"計算個人化建議量失敗: {e}")
+            targets = None
+        if targets:
+            return personal_targets.recommendations(total, targets)
+    return calculate_diet_recommendations(total)
+
+
 def _log_items(mode, rows):
     """份量列（class / count / weight_g）換成要存進紀錄的明細。營養數字一律用營養表現算，不採用前端傳來的數字。"""
     src = mode['nutrition']
@@ -221,7 +236,7 @@ def _render_result(mode, ctx, request_start, chosen=None):
 
     res = compute_nutrition(confident, mode['nutrition'], detection_weight)
     counts, total = res['detection_counts'], res['total_nutrition']
-    recs = calculate_diet_recommendations(total)
+    recs = _recs(total)
 
     attach_candidates(res['items'], [g for g in groups if g[0] in confident], mode['nutrition'], mode['name_of'], detection_weight)
     portion_rows = build_portion_rows(res['items'], mode['nutrition'], mode['name_of'])
@@ -380,7 +395,7 @@ def regen_advice():
         return jsonify({'success': False, 'error': '資料格式錯誤'}), 400
     if not counts:
         return jsonify({'success': False, 'error': '沒有可分析的食物'}), 400
-    token = advice_registry.register((counts, total, calculate_diet_recommendations(total), detection_weight,
+    token = advice_registry.register((counts, total, _recs(total), detection_weight,
                                       mode['advice_name_map'], mode['advice_category_map']))
     return jsonify({'success': True, 'token': token})
 
@@ -457,8 +472,9 @@ if dlog:
     def _daily_view(day):
         """某天的紀錄加上與每日建議量的比較（百分比不封頂，超過 100% 也看得出來）。"""
         data = dlog.get_day(day)
-        targets = {k: v['recommended'] for k, v in calculate_diet_recommendations(data['totals']).items()
-                   if isinstance(v, dict)}
+        recs = _recs(data['totals'])
+        targets = {k: v['recommended'] for k, v in recs.items() if isinstance(v, dict)}
+        data['personalized'] = bool(recs.get('personalized'))
         data['targets'] = targets
         data['pct'] = {k: round(data['totals'][k] / targets[k] * 100) for k in NUTRIENT_KEYS}
         return data
@@ -495,13 +511,15 @@ if dlog:
 
     @app.route('/profile')
     def profile_page():
-        return render_template('profile.html', profile=dlog.get_profile())
+        profile = dlog.get_profile()
+        return render_template('profile.html', profile=profile, derived=personal_targets.compute(profile))
 
     @app.route('/api/profile', methods=['GET', 'POST'])
     def api_profile():
         """個人資料（過敏與不吃的食物、喜好、目標、身體資訊）。只會放進 AI 的提示詞，不影響營養數字。"""
         if request.method == 'GET':
-            return jsonify({'success': True, 'profile': dlog.get_profile()})
+            profile = dlog.get_profile()
+            return jsonify({'success': True, 'profile': profile, 'derived': personal_targets.compute(profile)})
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
             return jsonify({'success': False, 'error': '資料格式錯誤'}), 400
@@ -509,7 +527,7 @@ if dlog:
             saved = dlog.save_profile(data)
         except ValueError as e:
             return jsonify({'success': False, 'error': str(e)}), 400
-        return jsonify({'success': True, 'profile': saved})
+        return jsonify({'success': True, 'profile': saved, 'derived': personal_targets.compute(saved)})
 
     @app.route('/api/log/meals/<int:meal_id>/time', methods=['POST'])
     def log_set_meal_time(meal_id):

@@ -158,6 +158,27 @@ def avoid_words(profile):
     return [w for w in re.split(r'[、,，;；/／\s]+', profile.get('avoid') or '') if w]
 
 
+def _derived_text(profile):
+    """程式用身體資訊算好的數字（BMI、基礎代謝、個人化建議量）。AI 只負責引用與說明，不自己算。"""
+    try:
+        import personal_targets
+        derived = personal_targets.compute(profile)
+    except Exception as e:
+        print(f"[LLM] 計算個人化數字失敗：{e}")
+        return ''
+    parts = []
+    if derived['bmi'] is not None:
+        parts.append(f"BMI {derived['bmi']:g}" + (f"（{derived['bmi_label']}）" if derived['bmi_label'] else ''))
+    t = derived['targets']
+    if t:
+        parts.append(f"基礎代謝約 {derived['bmr']} 大卡、每日總消耗約 {derived['tdee']} 大卡")
+        parts.append(f"依目標調整後的每日建議量：熱量 {t['calories']} 大卡、蛋白質 {t['protein']} 公克、"
+                     f"碳水 {t['carbs']} 公克、膳食纖維 {t['fiber']} 公克、脂肪 {t['fat']} 公克")
+    if parts and derived['notes']:
+        parts.append('程式的提醒：' + '；'.join(derived['notes']))
+    return ('程式算好的數字：' + '；'.join(parts)) if parts else ''
+
+
 def profile_text(profile=None):
     """個人資料轉成提示詞片段；一項都沒填就回傳空字串。資料只放進提示詞，不會改變程式算出的營養數字。"""
     profile = _load_profile() if profile is None else profile
@@ -182,11 +203,14 @@ def profile_text(profile=None):
         body.append(_ACTIVITY_TEXT[profile['activity']])
     if body:
         lines.append('身體資訊：' + '、'.join(body))
+    derived = _derived_text(profile)
+    if derived:
+        lines.append(derived)
     if not lines:
         return ''
     return ("【使用者的個人資料】\n" + '\n'.join(lines) + "\n"
-            "請讓建議符合這些資料。只能引用上面提供的資料，不要自己計算 BMI、基礎代謝或每日熱量等數字，"
-            "也不要假設資料以外的病史或習慣。\n")
+            "請讓建議符合這些資料。只能引用上面提供的資料與數字，不要自己計算 BMI、基礎代謝或每日熱量等數字"
+            "（程式已算好的請直接引用，不要改動），也不要假設資料以外的病史或習慣。\n")
 
 
 def build_query(detections, nutrition, recommendations, weight, name_map, category_map, avoid=()):

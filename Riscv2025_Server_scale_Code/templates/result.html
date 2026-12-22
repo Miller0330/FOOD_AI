@@ -305,7 +305,11 @@
                                             {% endfor %}
                                         </table>
                                         <div class="small text-muted">
+                                            {% if result.recommendations.personalized %}
+                                            <p class="mb-0">* 建議每日攝取量由程式依你的個人資料估算，是粗略估算，不是醫療建議。<a href="/profile">查看計算結果</a></p>
+                                            {% else %}
                                             <p class="mb-0">* 建議每日攝取量基於一般成人標準，實際需求可能因個人差異而不同。</p>
+                                            {% endif %}
                                         </div>
                                     </div>
                                 </div>

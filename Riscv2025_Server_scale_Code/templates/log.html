@@ -79,7 +79,11 @@
                             </tr>
                             {% endfor %}
                         </table>
-                        <div class="small text-muted">* 建議量為一般成人標準，實際需求可能因個人差異而不同。</div>
+                        {% if data.personalized %}
+                        <div class="small text-muted">* 建議量由程式依你的個人資料估算（基礎代謝用 Mifflin-St Jeor 公式，再依運動量與目標調整），是一般健康成人的粗略估算，不是醫療建議。<a href="/profile">查看計算結果</a></div>
+                        {% else %}
+                        <div class="small text-muted">* 建議量為一般成人標準，實際需求可能因個人差異而不同。填寫<a href="/profile">個人資料</a>（年齡、性別、身高、體重）後，會改用依你估算的建議量。</div>
+                        {% endif %}
                         {% else %}
                         <p class="text-muted mb-0">這天還沒有紀錄。辨識食物後，結果會自動記錄在這裡。</p>
                         {% endif %}
